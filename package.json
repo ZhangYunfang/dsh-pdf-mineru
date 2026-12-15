@@ -1,6 +1,6 @@
 {
   "name": "dsh-pdf-mineru",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "(local build) Read PDFs and other documents in DeepSeek Harness with MinerU 4 self-hosted V1 API, plus tokenless cloud, batch, URL sources, anchors and rate limits.",
   "keywords": [
     "dsh-plugin",

@@ -23,7 +23,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { SelfHostedV1Uploader } from './upload.js'
+import { SelfHostedV1Uploader, resolveTransferUrl, transferHeaders } from './upload.js'
 import { canonicalizingSink } from './canonical-artifacts.js'
 import { Readable } from 'node:stream'
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web'
@@ -31,7 +31,7 @@ import type { MinerUFileState, MinerUJobState } from '../../domain/job.js'
 import type { MinerUFileId } from '../../domain/ids.js'
 import { SELF_HOSTED_TIERS, type SelfHostedV1Config } from '../../config/model.js'
 import type { ArtifactRef } from '../../domain/result.js'
-import { isUrlSource, OPTIONAL_ARTIFACT_KINDS, type ArtifactKind, type CanonicalParseRequest, type PreparedSource } from '../../domain/request.js'
+import { isUrlSource, OPTIONAL_ARTIFACT_KINDS, type ArtifactKind, type CanonicalParseRequest, type PreparedSource, type PreparedSourceFile } from '../../domain/request.js'
 import {
   MinerUError,
   type MinerUFailure,
@@ -72,8 +72,14 @@ import {
   readBoundedResponseText,
 } from '../http/retry.js'
 
-/** The only output format the plugin consumes; it carries every canonical artifact. */
-export const SELF_HOSTED_V1_ARCHIVE_FORMAT = 'zip'
+/** MinerU 4 self-hosted wire protocol: 4.0.x Jobs API vs 4.1+ Tasks API. */
+export type SelfHostedV1Protocol = 'jobs' | 'tasks'
+
+/** The archive output format each protocol consumes; it carries every canonical artifact. */
+const ARCHIVE_FORMAT: Readonly<Record<SelfHostedV1Protocol, string>> = { jobs: 'zip', tasks: 'default' }
+
+/** Legacy alias kept for the Jobs path and tests. */
+export const SELF_HOSTED_V1_ARCHIVE_FORMAT = ARCHIVE_FORMAT.jobs
 
 /** Media types for the optional renderings MinerU 4 can export beside the archive. */
 const RENDERING_MEDIA_TYPES: Readonly<Record<(typeof OPTIONAL_ARTIFACT_KINDS)[number], string>> = {
@@ -96,9 +102,16 @@ export interface SelfHostedV1HealthResponse {
   readonly status?: string
   readonly version?: string
   readonly features?: {
+    readonly task_output_formats?: readonly string[]
     readonly output_formats?: readonly string[]
     readonly sources?: readonly string[]
   }
+}
+
+/** Detects which wire protocol a deployment speaks from its health document. */
+export function detectSelfHostedV1Protocol(health: SelfHostedV1HealthResponse): SelfHostedV1Protocol {
+  // 4.1+ Tasks advertises `task_output_formats`; 4.0.x Jobs advertises `output_formats` only.
+  return Array.isArray(health.features?.task_output_formats) ? 'tasks' : 'jobs'
 }
 
 export interface SelfHostedV1OutputFileRef {
@@ -106,11 +119,22 @@ export interface SelfHostedV1OutputFileRef {
   readonly bytes?: number
 }
 
+export interface SelfHostedV1UploadAction {
+  readonly url?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly expires_at?: number
+}
+
+/** One upstream file entry, shared by the 4.0.x Jobs and 4.1+ Tasks wire shapes. */
 export interface SelfHostedV1JobFile {
   readonly file_id?: string | null
+  readonly file_name?: string
   readonly name?: string
   readonly page_range?: string
   readonly status?: string
+  readonly bytes?: number
+  readonly upload?: SelfHostedV1UploadAction | null
+  readonly result_url?: string | null
   readonly output_files?: Readonly<Record<string, SelfHostedV1OutputFileRef | null>> | null
   /** V1 error object, for example `engine_dead`, `parse_failed` or a Router's `upstream_job_lost`. */
   readonly error?: {
@@ -123,6 +147,13 @@ export interface SelfHostedV1JobFile {
 
 export interface SelfHostedV1JobResponse {
   readonly job_id?: string
+  readonly status?: string
+  readonly files?: readonly SelfHostedV1JobFile[]
+  readonly progress?: { readonly completed?: number; readonly failed?: number; readonly total?: number } | null
+}
+
+export interface SelfHostedV1TaskResponse {
+  readonly task_id?: string
   readonly status?: string
   readonly files?: readonly SelfHostedV1JobFile[]
   readonly progress?: { readonly completed?: number; readonly failed?: number; readonly total?: number } | null
@@ -169,6 +200,7 @@ export function mapSelfHostedV1JobState(rawStatus: unknown): MinerUJobState {
     throw new MinerUError(failure('REMOTE_PARSE_FAILED', 'Missing job status from MinerU server response', false, { provider: 'self-hosted-v1' }))
   }
   switch (rawStatus.toLowerCase()) {
+    case 'waiting-file':
     case 'queued':
     case 'pending':
       return 'queued'
@@ -203,6 +235,7 @@ export function mapSelfHostedV1FileState(rawStatus: unknown): MinerUFileState {
     throw new MinerUError(failure('REMOTE_PARSE_FAILED', 'Missing file status from MinerU server response', false, { provider: 'self-hosted-v1' }))
   }
   switch (rawStatus.toLowerCase()) {
+    case 'waiting-file':
     case 'queued':
     case 'pending':
       return 'queued'
@@ -220,6 +253,13 @@ export function mapSelfHostedV1FileState(rawStatus: unknown): MinerUFileState {
   }
 }
 
+/** Upstream file display name: Tasks uses `file_name` first, Jobs echoes `name`. */
+function jobFileName(file: SelfHostedV1JobFile): string | undefined {
+  return typeof file.file_name === 'string' ? file.file_name
+    : typeof file.name === 'string' ? file.name
+    : undefined
+}
+
 /**
  * Matches a submitted file to its upstream job entry. The V1 API echoes job files in
  * submission order, so the positional entry wins when its name agrees; otherwise a
@@ -231,10 +271,10 @@ export function matchV1JobFile(
   index: number,
 ): SelfHostedV1JobFile | undefined {
   const positional = jobFiles[index]
-  if (positional !== undefined && (typeof positional.name !== 'string' || positional.name === file.name)) {
+  if (positional !== undefined && (jobFileName(positional) === undefined || jobFileName(positional) === file.name)) {
     return positional
   }
-  const named = jobFiles.filter(candidate => candidate.name === file.name)
+  const named = jobFiles.filter(candidate => jobFileName(candidate) === file.name)
   return named.length === 1 ? named[0] : undefined
 }
 
@@ -320,30 +360,42 @@ export class SelfHostedV1Provider implements MinerUProvider {
   }
 
   private async discoverDeployment(context: ProviderCallContext, health: SelfHostedV1HealthResponse) {
+    const protocol = detectSelfHostedV1Protocol(health)
     const response = await this.requestJson<{ readonly data?: readonly { readonly id?: unknown }[] }>(
       'GET', '/v1/tiers', undefined, {}, context, [200], { operation: 'probe', retry: true },
     )
     if (!Array.isArray(response?.data)) throw new MinerUError(failure('REMOTE_PARSE_FAILED', 'Invalid V1 tiers response', false, { provider: this.id }))
     const availableTiers = [...new Set(response.data.map(item => item?.id).filter((id): id is string => typeof id === 'string' && (SELF_HOSTED_TIERS as readonly string[]).includes(id)))]
-    const outputFormats = Array.isArray(health.features?.output_formats)
-      ? [...new Set(health.features.output_formats.filter(value => ['markdown', 'middle_json', 'structured_content', 'zip'].includes(value)))] : []
-    const sourceTypes = Array.isArray(health.features?.sources)
-      ? [...new Set(health.features.sources.filter(value => ['file_id', 'url', 'inline'].includes(value)))] : []
-    return { availableTiers, outputFormats, sourceTypes }
+    const outputFormats = protocol === 'tasks'
+      ? (Array.isArray(health.features?.task_output_formats)
+        ? [...new Set(health.features.task_output_formats.filter(value => ['default', 'docx', 'html', 'latex'].includes(value)))] : [])
+      : (Array.isArray(health.features?.output_formats)
+        ? [...new Set(health.features.output_formats.filter(value => ['markdown', 'middle_json', 'structured_content', 'zip'].includes(value)))] : [])
+    const sourceTypes = protocol === 'tasks'
+      ? (Array.isArray(health.features?.sources)
+        ? [...new Set(health.features.sources.filter(value => ['upload', 'url'].includes(value)))] : [])
+      : (Array.isArray(health.features?.sources)
+        ? [...new Set(health.features.sources.filter(value => ['file_id', 'url', 'inline'].includes(value)))] : [])
+    return { protocol, availableTiers, outputFormats, sourceTypes }
   }
 
-  private deploymentIssue(deployment: { availableTiers: readonly string[]; outputFormats: readonly string[]; sourceTypes: readonly string[] }): string | undefined {
-    if (!deployment.outputFormats.includes('zip')) return 'This V1 deployment does not advertise the required zip output'
-    if (!deployment.sourceTypes.includes('file_id')) return 'This V1 deployment does not advertise uploaded file_id sources'
+  private deploymentIssue(
+    protocol: SelfHostedV1Protocol,
+    deployment: { availableTiers: readonly string[]; outputFormats: readonly string[]; sourceTypes: readonly string[] },
+  ): string | undefined {
+    const archive = ARCHIVE_FORMAT[protocol]
+    const requiredSource = protocol === 'tasks' ? 'upload' : 'file_id'
+    if (!deployment.outputFormats.includes(archive)) return `This V1 deployment does not advertise the required ${archive} output`
+    if (!deployment.sourceTypes.includes(requiredSource)) return `This V1 deployment does not advertise ${requiredSource} sources`
     if (deployment.availableTiers.length === 0) return 'This V1 deployment advertises no supported parse tiers'
     if (this.config.tier !== undefined && !deployment.availableTiers.includes(this.config.tier)) return 'The configured V1 tier is not available on this deployment'
     return undefined
   }
 
   private async probeHealth(context: ProviderCallContext, health: SelfHostedV1HealthResponse): Promise<ProviderProbeResult> {
-    const deployment = await this.discoverDeployment(context, health)
+    const { protocol, ...deployment } = await this.discoverDeployment(context, health)
     const healthy = health.status === undefined || health.status === 'ok' || health.status === 'healthy'
-    const diagnostics = healthy ? this.deploymentIssue(deployment) : 'Server reported unhealthy status'
+    const diagnostics = healthy ? this.deploymentIssue(protocol, deployment) : 'Server reported unhealthy status'
     return {
       available: healthy && diagnostics === undefined, provider: this.id, protocolVersion: 'v1',
       authentication: context.credential?.trim() ? 'valid' : 'not-configured',
@@ -363,13 +415,26 @@ export class SelfHostedV1Provider implements MinerUProvider {
     }
     await assertSourcesUnchanged(sources, context.signal)
     const health = await this.health(context)
+    const protocol = detectSelfHostedV1Protocol(health)
     if (health.status !== undefined && health.status !== 'ok' && health.status !== 'healthy') {
       throw new MinerUError(failure('PROVIDER_UNAVAILABLE', 'V1 server reported unhealthy status', true, { provider: this.id }))
     }
     const deployment = await this.discoverDeployment(context, health)
-    const issue = this.deploymentIssue(deployment)
+    const issue = this.deploymentIssue(protocol, deployment)
     if (issue !== undefined) throw new MinerUError(failure('UNSUPPORTED_OPTION', issue, false, { provider: this.id }))
 
+    return protocol === 'tasks'
+      ? await this.submitTasks(request, sources, context)
+      : await this.submitJobs(request, sources, context, deployment)
+  }
+
+  /** 4.0.x Jobs API submission: allocate upload sessions, then POST /v1/parse/jobs. */
+  private async submitJobs(
+    request: CanonicalParseRequest,
+    sources: readonly PreparedSource[],
+    context: ProviderCallContext,
+    deployment: { readonly sourceTypes: readonly string[] },
+  ): Promise<ProviderSubmission> {
     const upstreamFileIds: (string | undefined)[] = []
     for (let index = 0; index < sources.length; index++) {
       context.signal.throwIfAborted()
@@ -421,10 +486,90 @@ export class SelfHostedV1Provider implements MinerUProvider {
       fileId: file.fileId,
       name: file.name,
     }))
-    const ref: ProviderJobRef = { provider: 'self-hosted-v1', taskId: jobId, files: submittedFiles }
+    const ref: ProviderJobRef = { provider: 'self-hosted-v1', protocol: 'jobs', taskId: jobId, files: submittedFiles }
 
     const snapshot = this.snapshotFromJob(ref, job, context)
     return { ref, state: snapshot.state, files: snapshot.files }
+  }
+
+  /** 4.1+ Tasks API submission: POST /v1/tasks with an inline byte manifest, then PUT waiting files. */
+  private async submitTasks(
+    request: CanonicalParseRequest,
+    sources: readonly PreparedSource[],
+    context: ProviderCallContext,
+  ): Promise<ProviderSubmission> {
+    for (const source of sources) {
+      if (isUrlSource(source)) {
+        throw new MinerUError(failure('UNSUPPORTED_OPTION', 'The 4.1+ Tasks API does not accept URL sources; provide local files', false, { provider: this.id }))
+      }
+    }
+    const files = sources as readonly PreparedSourceFile[]
+    const pageRange = request.semantics.pages?.trim()
+    const tier = this.config.tier
+    const payload = {
+      files: files.map(source => ({
+        file_name: source.name,
+        bytes: source.bytes,
+        sha256sum: source.sha256,
+        ...(pageRange === undefined || pageRange === '' ? {} : { page_range: pageRange }),
+      })),
+      ...(tier === undefined ? {} : { tier }),
+      ocr_mode: request.semantics.parseMethod,
+      output_formats: [ARCHIVE_FORMAT.tasks],
+    }
+
+    const created = await this.requestJson<SelfHostedV1TaskResponse>(
+      'POST',
+      '/v1/tasks',
+      JSON.stringify(payload),
+      { 'content-type': 'application/json' },
+      context,
+      [202],
+      { operation: 'submit', retry: false },
+    )
+    const taskId = created?.task_id
+    if (typeof taskId !== 'string' || taskId.trim() === '') {
+      throw new MinerUError(failure('REMOTE_PARSE_FAILED', 'MinerU server did not return a valid task_id', false, { provider: 'self-hosted-v1' }))
+    }
+
+    const createdFiles = Array.isArray(created.files) ? created.files : []
+    const submittedFiles: ProviderSubmittedFile[] = []
+    let uploaded = false
+    for (let index = 0; index < files.length; index++) {
+      context.signal.throwIfAborted()
+      const source = files[index]!
+      const createdFile = createdFiles[index]
+      const upstreamId = createdFile?.file_id
+      if (typeof upstreamId !== 'string' || upstreamId.trim() === '') {
+        throw new MinerUError(failure('REMOTE_PARSE_FAILED', `MinerU server did not return a file id for "${source.name}"`, false, { provider: 'self-hosted-v1', fileId: source.fileId }))
+      }
+      submittedFiles.push({ dataId: upstreamId, fileId: source.fileId, name: source.name })
+      if (createdFile?.status === 'waiting-file' && createdFile.upload && typeof createdFile.upload.url === 'string' && createdFile.upload.url.trim() !== '') {
+        await this.uploader.putTaskUpload(createdFile.upload.url, createdFile.upload.headers ?? {}, source, context)
+        uploaded = true
+      }
+    }
+
+    const ref: ProviderJobRef = { provider: 'self-hosted-v1', protocol: 'tasks', taskId, files: submittedFiles }
+    const task = uploaded ? await this.getTask(taskId, context, 'inspect') : created
+    const snapshot = this.snapshotFromJob(ref, task, context)
+    return { ref, state: snapshot.state, files: snapshot.files }
+  }
+
+  private async getTask(
+    taskId: string,
+    context: ProviderCallContext,
+    operation: ProviderRetryOperation,
+  ): Promise<SelfHostedV1TaskResponse> {
+    return await this.requestJson<SelfHostedV1TaskResponse>(
+      'GET',
+      `/v1/tasks/${encodeURIComponent(taskId)}`,
+      undefined,
+      {},
+      context,
+      [200],
+      { operation, retry: true },
+    )
   }
 
   async inspect(ref: ProviderJobRef, context: ProviderCallContext): Promise<ProviderJobSnapshot> {
@@ -432,16 +577,18 @@ export class SelfHostedV1Provider implements MinerUProvider {
     if (ref.provider !== 'self-hosted-v1') {
       throw new MinerUError(failure('INVALID_REQUEST', `Unsupported provider ref for the self-hosted V1 API adapter`))
     }
-    const job = await this.requestJson<SelfHostedV1JobResponse>(
-      'GET',
-      `/v1/parse/jobs/${encodeURIComponent(ref.taskId)}`,
-      undefined,
-      {},
-      context,
-      [200],
-      { operation: 'inspect', retry: true },
-    )
-    return this.snapshotFromJob(ref, job, context)
+    const task = ref.protocol === 'tasks'
+      ? await this.getTask(ref.taskId, context, 'inspect')
+      : await this.requestJson<SelfHostedV1JobResponse>(
+          'GET',
+          `/v1/parse/jobs/${encodeURIComponent(ref.taskId)}`,
+          undefined,
+          {},
+          context,
+          [200],
+          { operation: 'inspect', retry: true },
+        )
+    return this.snapshotFromJob(ref, task, context)
   }
 
   async collect(
@@ -455,15 +602,17 @@ export class SelfHostedV1Provider implements MinerUProvider {
       throw new MinerUError(failure('INVALID_REQUEST', `Unsupported provider ref for the self-hosted V1 API adapter`))
     }
 
-    const job = await this.requestJson<SelfHostedV1JobResponse>(
-      'GET',
-      `/v1/parse/jobs/${encodeURIComponent(ref.taskId)}`,
-      undefined,
-      {},
-      context,
-      [200],
-      { operation: 'collect', retry: true },
-    )
+    const job = ref.protocol === 'tasks'
+      ? await this.getTask(ref.taskId, context, 'collect')
+      : await this.requestJson<SelfHostedV1JobResponse>(
+          'GET',
+          `/v1/parse/jobs/${encodeURIComponent(ref.taskId)}`,
+          undefined,
+          {},
+          context,
+          [200],
+          { operation: 'collect', retry: true },
+        )
     const jobFiles = Array.isArray(job?.files) ? job.files : []
     const collectedFiles: ProviderCollectedFile[] = []
 
@@ -495,13 +644,21 @@ export class SelfHostedV1Provider implements MinerUProvider {
         }))
       }
 
-      const archive = jobFile.output_files?.[SELF_HOSTED_V1_ARCHIVE_FORMAT]
-      const archiveFileId = archive?.file_id
-      if (typeof archiveFileId !== 'string' || archiveFileId.trim() === '') {
-        throw archiveInvalid(`Completed file "${file.name}" has no ${SELF_HOSTED_V1_ARCHIVE_FORMAT} output`, file.fileId)
+      let temporary: { path: string }
+      if (ref.protocol === 'tasks') {
+        const resultUrl = jobFile.result_url
+        if (typeof resultUrl !== 'string' || resultUrl.trim() === '') {
+          throw archiveInvalid(`Completed file "${file.name}" has no result URL`, file.fileId)
+        }
+        temporary = await this.downloadTaskArchive(resultUrl, file.fileId, sink, context, index)
+      } else {
+        const archive = jobFile.output_files?.[SELF_HOSTED_V1_ARCHIVE_FORMAT]
+        const archiveFileId = archive?.file_id
+        if (typeof archiveFileId !== 'string' || archiveFileId.trim() === '') {
+          throw archiveInvalid(`Completed file "${file.name}" has no ${SELF_HOSTED_V1_ARCHIVE_FORMAT} output`, file.fileId)
+        }
+        temporary = await this.downloadResultArchive(archiveFileId, sink, context, index)
       }
-
-      const temporary = await this.downloadResultArchive(archiveFileId, sink, context, index)
       const extracted = await extractSafeZip({
         zipPath: temporary.path,
         sink: canonicalizingSink(sink),
@@ -510,7 +667,9 @@ export class SelfHostedV1Provider implements MinerUProvider {
         limits: context.limits,
         signal: context.signal,
       })
-      const extraArtifacts = await this.collectRenderings(request, jobFile, file.fileId, sink, context, index)
+      const extraArtifacts = ref.protocol === 'jobs'
+        ? await this.collectRenderings(request, jobFile, file.fileId, sink, context, index)
+        : []
       collectedFiles.push(...mergeArtifacts(extracted, file.fileId, extraArtifacts))
     }
 
@@ -519,7 +678,7 @@ export class SelfHostedV1Provider implements MinerUProvider {
 
   private snapshotFromJob(
     ref: Extract<ProviderJobRef, { readonly provider: 'self-hosted-v1' }>,
-    job: SelfHostedV1JobResponse,
+    job: { readonly status?: string; readonly files?: readonly SelfHostedV1JobFile[] },
     context: ProviderCallContext,
   ): { state: MinerUJobState; files: readonly ProviderFileSnapshot[] } {
     const jobFiles = Array.isArray(job?.files) ? job.files : []
@@ -651,6 +810,7 @@ export class SelfHostedV1Provider implements MinerUProvider {
     return artifacts
   }
 
+  /** Jobs API download: GET /v1/files/{file_id}/content into staging. */
   private async downloadResultArchive(
     fileId: string,
     sink: ArtifactSink,
@@ -662,7 +822,30 @@ export class SelfHostedV1Provider implements MinerUProvider {
     if (typeof context.credential === 'string' && context.credential.trim() !== '') {
       headers['authorization'] = `Bearer ${context.credential}`
     }
+    return await this.downloadArchiveFrom(url, headers, sink, context, index, fileId)
+  }
 
+  /** Tasks API download: GET files[].result_url into staging. */
+  private async downloadTaskArchive(
+    resultUrl: string,
+    fileId: string,
+    sink: ArtifactSink,
+    context: ProviderCallContext,
+    index: number,
+  ): Promise<{ path: string }> {
+    const url = resolveTransferUrl(resultUrl, this.options.baseUrl, 'download')
+    const headers = transferHeaders(undefined, url, this.options.baseUrl, context.credential, 'download')
+    return await this.downloadArchiveFrom(url, headers, sink, context, index, fileId)
+  }
+
+  private async downloadArchiveFrom(
+    url: string | URL,
+    headers: Record<string, string>,
+    sink: ArtifactSink,
+    context: ProviderCallContext,
+    index: number,
+    stagingKey: string,
+  ): Promise<{ path: string }> {
     return await executeWithRetry({
       provider: 'self-hosted-v1',
       operation: 'result-download',
@@ -731,7 +914,7 @@ export class SelfHostedV1Provider implements MinerUProvider {
             // The submitted-file index keeps two files that resolve to the same archive id
             // from colliding on one staging temporary name.
             return await sink.writeTemporary(
-              `mineru_v1_${String(index)}_${fileId.replace(/[^A-Za-z0-9._-]/g, '_')}.zip`,
+              `mineru_v1_${String(index)}_${stagingKey.replace(/[^A-Za-z0-9._-]/g, '_')}.zip`,
               nodeStream,
               context.limits.maxZipDownloadBytes,
             )

@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## 0.4.0 - 2026-12-15
+
+### Added
+
+- `self-hosted-v1` now speaks **both** MinerU 4 wire protocols and picks one automatically from the health document: 4.0.x Jobs API (`/v1/uploads` + `/v1/parse/jobs`, archive format `zip`) or 4.1+ Tasks API (`/v1/tasks`, `PUT files[].upload.url`, `GET files[].result_url`, archive format `default`). A `protocol: 'jobs' | 'tasks'` field rides the job ref, so `inspect`/`collect` follow the same wire the submission chose.
+- `detectSelfHostedV1Protocol` picks Tasks when the health document advertises `features.task_output_formats` and Jobs otherwise.
+
+### Changed
+
+- `SelfHostedV1JobFile` now carries the Tasks fields (`file_name`, `bytes`, `upload`, `result_url`) beside the Jobs fields, so one file shape serves both protocols.
+- `mapSelfHostedV1JobState` / `mapSelfHostedV1FileState` accept the Tasks `waiting-file` state.
+
+### Not yet
+
+- Tasks URL sources and Tasks optional renderings (`docx`/`html`/`latex`) are not wired yet; a URL source on a Tasks deployment fails with `UNSUPPORTED_OPTION`. Real MinerU 4.4.6 end-to-end verification is pending a host with 4.4.6 installed.
+
 ## 0.3.0 - 2026-12-15
 
 ### Changed

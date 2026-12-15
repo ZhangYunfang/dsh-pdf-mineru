@@ -226,7 +226,7 @@ async function v1Submission(configure?: (mock: V1Mock) => void, config: Partial<
 }
 
 const ONE_FILE: readonly ProviderSubmittedFile[] = [{ dataId: 'd1', fileId: createFileId(SHA256_A), name: 'doc.pdf' }]
-const jobRef = (files = ONE_FILE): ProviderJobRef => ({ provider: 'self-hosted-v1', taskId: 'job_1', files })
+const jobRef = (files = ONE_FILE): ProviderJobRef => ({ provider: 'self-hosted-v1', protocol: 'jobs', taskId: 'job_1', files })
 const fileEntry = (status: string, extra: Record<string, unknown> = {}) =>
   ({ file_id: 'file_up_1', name: 'doc.pdf', page_range: '', status, output_files: null, error: null, ...extra })
 const TWO_FILES: readonly ProviderSubmittedFile[] = [...ONE_FILE, { dataId: 'd2', fileId: createFileId(SHA256_B), name: 'doc2.pdf' }]

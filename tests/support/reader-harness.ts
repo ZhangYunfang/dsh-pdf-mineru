@@ -129,7 +129,9 @@ export class FakeProvider implements MinerUProvider {
     const files = request.files.map(file => ({ dataId: 'data_' + file.fileId, fileId: file.fileId, name: file.name }))
     const ref: ProviderJobRef = this.id === 'official-v4'
       ? { provider: 'official-v4', batchId: 'fake-batch-' + String(this.submitCount), files }
-      : { provider: this.id, taskId: 'fake-task-' + String(this.submitCount), files }
+      : this.id === 'self-hosted-v1'
+        ? { provider: 'self-hosted-v1', protocol: 'jobs', taskId: 'fake-task-' + String(this.submitCount), files }
+        : { provider: this.id, taskId: 'fake-task-' + String(this.submitCount), files }
     return { ref, state: 'processing', files: files.map(file => ({ fileId: file.fileId, state: 'processing' })) }
   }
 

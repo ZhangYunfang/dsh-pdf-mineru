@@ -163,7 +163,7 @@ describe('SelfHostedLegacyV2Provider', () => {
   describe('inspect (GET /tasks/{id})', () => {
     it('rejects V1 references instead of dispatching that protocol', async () => {
       const provider = legacy('http://127.0.0.1:1')
-      const ref: ProviderJobRef = { provider: 'self-hosted-v1', taskId: 'v1_job', files: [] }
+      const ref: ProviderJobRef = { provider: 'self-hosted-v1', protocol: 'jobs', taskId: 'v1_job', files: [] }
       await expect(provider.inspect(ref, callContext())).rejects.toMatchObject({ failure: { code: 'INVALID_REQUEST' } })
       await expect(provider.collect(ref, canonicalRequest(), new RecordingSink(), callContext()))
         .rejects.toMatchObject({ failure: { code: 'INVALID_REQUEST' } })

@@ -70,7 +70,7 @@ export type ProviderJobRef =
       readonly taskId: string
       readonly files: readonly ProviderSubmittedFile[]
     }
-  | { readonly provider: 'self-hosted-v1'; readonly taskId: string; readonly files: readonly ProviderSubmittedFile[] }
+  | { readonly provider: 'self-hosted-v1'; readonly protocol: 'jobs' | 'tasks'; readonly taskId: string; readonly files: readonly ProviderSubmittedFile[] }
   | { readonly provider: 'official-v4'; readonly batchId: string; readonly files: readonly ProviderSubmittedFile[] }
   | { readonly provider: 'agent-v1'; readonly taskId: string; readonly files: readonly ProviderSubmittedFile[] }
 

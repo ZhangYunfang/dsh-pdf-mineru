@@ -67,6 +67,55 @@ export function isInsecureCrossOriginUpload(target: URL, baseUrl: URL): boolean 
   return target.protocol === 'http:' && baseUrl.protocol !== 'http:' && !isSameOriginUrl(target, baseUrl)
 }
 
+/** Resolves a service-provided upload or result URL against the configured API base. */
+export function resolveTransferUrl(raw: string, baseUrl: URL, kind: 'upload' | 'download'): URL {
+  let target: URL
+  try {
+    target = new URL(raw, baseUrl)
+  } catch {
+    throw kind === 'upload'
+      ? uploadFailed('MinerU server returned an invalid upload URL')
+      : new MinerUError(failure('RESULT_DOWNLOAD_FAILED', 'MinerU server returned an invalid result URL', false, { provider: 'self-hosted-v1' }))
+  }
+  if ((target.protocol !== 'https:' && target.protocol !== 'http:') || target.username !== '' || target.password !== '') {
+    throw kind === 'upload'
+      ? uploadFailed('MinerU server returned an unsupported upload URL')
+      : new MinerUError(failure('RESULT_DOWNLOAD_FAILED', 'MinerU server returned an unsupported result URL', false, { provider: 'self-hosted-v1' }))
+  }
+  if (isInsecureCrossOriginUpload(target, baseUrl)) {
+    throw kind === 'upload'
+      ? uploadFailed('MinerU server returned an insecure cross-origin upload URL')
+      : new MinerUError(failure('RESULT_DOWNLOAD_FAILED', 'MinerU server returned an insecure cross-origin result URL', false, { provider: 'self-hosted-v1' }))
+  }
+  return target
+}
+
+/** Builds transfer headers; the API key is attached only same-origin, service headers win. */
+export function transferHeaders(
+  serviceHeaders: Readonly<Record<string, string>> | undefined,
+  target: URL,
+  baseUrl: URL,
+  credential: string | undefined,
+  kind: 'upload' | 'download',
+): Record<string, string> {
+  const headers: Record<string, string> = {}
+  let serviceAuthorization = false
+  for (const [key, value] of Object.entries(serviceHeaders ?? {})) {
+    if (typeof value !== 'string' || /[\r\n]/.test(key) || /[\r\n]/.test(value)) {
+      throw kind === 'upload'
+        ? uploadFailed('MinerU server returned an invalid upload header')
+        : new MinerUError(failure('RESULT_DOWNLOAD_FAILED', 'MinerU server returned an invalid result header', false, { provider: 'self-hosted-v1' }))
+    }
+    if (key.toLowerCase() === 'authorization') serviceAuthorization = true
+    headers[key] = value
+  }
+  if (isSameOriginUrl(target, baseUrl) && !serviceAuthorization
+    && typeof credential === 'string' && credential.trim() !== '') {
+    headers['authorization'] = `Bearer ${credential}`
+  }
+  return headers
+}
+
 /** Owns V1 upload-session allocation, fresh byte PUTs, and completion. */
 export class SelfHostedV1Uploader {
   constructor(private readonly baseUrl: URL, private readonly client: ProviderHttpClient) {}
@@ -125,6 +174,16 @@ export class SelfHostedV1Uploader {
       throw uploadFailed(`MinerU server did not return a file id for "${name}"`)
     }
     return fileId
+  }
+
+  /** Tasks API upload: PUT bytes to the service-provided upload URL (no session allocation). */
+  async putTaskUpload(
+    rawUploadUrl: string,
+    uploadHeaders: Readonly<Record<string, string>>,
+    source: PreparedSourceFile,
+    context: ProviderCallContext,
+  ): Promise<void> {
+    await this.putUploadBytes(rawUploadUrl, uploadHeaders, source, context)
   }
 
   /**
