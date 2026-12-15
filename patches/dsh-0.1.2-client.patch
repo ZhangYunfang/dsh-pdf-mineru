@@ -248,10 +248,10 @@
 -			ctx.slots.inject("plugins.bundle.config", () => ctx.slots.register({
 -				name: "plugins.bundle.config",
 -				key: "dsh-pdf-mineru",
-+			// DSH 0.1.x has no "plugins.bundle.config" keyed slot: its Plugins section lists
-+			// feature tabs. Register the page as a tab and feed its props from this
-+			// plugin's own services, because tab entries are rendered without the keyed
-+			// prop face the page was written against.
++			// DSH 0.1.x has no "plugins.bundle.config" keyed slot: register the page as a
++			// top-level settings section and feed its props from this plugin's own services,
++			// because section entries are rendered without the keyed prop face the page was
++			// written against.
 +			const shellProps = Object.freeze({ rpc: connection.rpc, credentials: ctx.remote.credentials, t: ctx.locale.bind(NS) });
 +			class MineruSettingsBoundary extends react.Component {
 +				constructor(props) {
@@ -265,10 +265,10 @@
 +					return this.state.failed ? react.createElement("p", { role: "alert" }, "MinerU settings failed to render; see the browser console.") : this.props.children;
 +				}
 +			}
-+			ctx.slots.inject("settings.plugins.tab", () => ctx.slots.register({
-+				name: "settings.plugins.tab",
++			ctx.slots.inject("settings.section", () => ctx.slots.register({
++				name: "settings.section",
 +				id: "dsh-pdf-mineru",
-+				order: 45,
++				order: 20,
 +				label: () => "MinerU",
  				locale: NS,
  				inject: injected
